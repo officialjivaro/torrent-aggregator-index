@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
@@ -10,6 +11,7 @@ from urllib.parse import urlparse, urlunparse
 import yaml
 
 from .dedupe import dedupe_key, merge_items
+from .liveness import LivenessStore
 from .models import TorrentItem
 from .normalize import normalize_item
 
@@ -67,8 +69,11 @@ def item_source_ids(item: TorrentItem) -> set[str]:
 
 
 class CatalogStore:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, liveness: LivenessStore | None = None):
         self.path = Path(path)
+        # Without a liveness store nothing is filtered.
+        self.liveness = liveness
+        self.intake_skipped: Counter[str] = Counter()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.connection = sqlite3.connect(self.path)
         self.connection.row_factory = sqlite3.Row
@@ -155,7 +160,37 @@ class CatalogStore:
     def __exit__(self, _exc_type, _exc, _traceback) -> None:
         self.close()
 
-    def merge(self, items: Iterable[TorrentItem], seen_at: str, soft_limit_bytes: int | None = None) -> int:
+    def _refuse(self, key: str, incoming: TorrentItem, known: bool, filter_dead: bool) -> bool:
+        """Decide at intake. Listed items stay out until a source reports a seeder."""
+        if self.liveness is None:
+            return False
+        if self.liveness.is_dead(key):
+            if filter_dead and not (incoming.seeders or 0) > 0:
+                self.intake_skipped["dead-list"] += 1
+                return True
+            self.liveness.revive([key])
+            return False
+        if filter_dead and not known and incoming.seeders == 0:
+            self.intake_skipped["new-without-seeders"] += 1
+            return True
+        return False
+
+    def update_seeders(self, rows: Iterable[tuple[str, int]]) -> None:
+        """Store seeder counts a tracker reported. The date an item was last seen is unchanged."""
+        with self.connection:
+            self.connection.executemany(
+                "UPDATE records SET payload_json = json_set(payload_json, '$.seeders', ?) WHERE dedupe_key = ?",
+                [(seeders, key) for key, seeders in rows],
+            )
+
+    def merge(
+        self,
+        items: Iterable[TorrentItem],
+        seen_at: str,
+        soft_limit_bytes: int | None = None,
+        *,
+        filter_dead: bool = False,
+    ) -> int:
         if soft_limit_bytes and self.size_bytes() >= soft_limit_bytes:
             raise CatalogCapacityError(
                 f"Catalog is already at its configured soft limit of {soft_limit_bytes} bytes: {self.path}"
@@ -171,6 +206,8 @@ class CatalogStore:
                     row = self.connection.execute(
                         "SELECT payload_json, first_seen, last_seen FROM records WHERE dedupe_key = ?", (key,)
                     ).fetchone()
+                    if self._refuse(key, incoming, row is not None, filter_dead):
+                        continue
                     if row:
                         existing = normalize_item(TorrentItem.from_mapping(json.loads(row["payload_json"])))
                         existing.first_seen = row["first_seen"]
@@ -229,6 +266,10 @@ class CatalogStore:
                     incoming.first_seen = incoming.first_seen or observed_at
                     incoming.last_seen = incoming.last_seen or observed_at
                     key = dedupe_key(incoming)
+                    # An old snapshot count is no proof that a dead item is back.
+                    if self.liveness and self.liveness.is_dead(key):
+                        self.intake_skipped["dead-list"] += 1
+                        continue
                     row = self.connection.execute(
                         "SELECT payload_json, first_seen, last_seen FROM records WHERE dedupe_key = ?", (key,)
                     ).fetchone()
@@ -290,7 +331,9 @@ class CatalogStore:
     def iter_active(self, source_ids: set[str], suppressions: Suppressions = EMPTY_SUPPRESSIONS):
         """Yield active records without loading the complete catalogue into RAM."""
 
-        for row in self.connection.execute("SELECT payload_json, first_seen, last_seen FROM records ORDER BY dedupe_key"):
+        for row in self.connection.execute("SELECT dedupe_key, payload_json, first_seen, last_seen FROM records ORDER BY dedupe_key"):
+            if self.liveness and self.liveness.is_dead(row["dedupe_key"]):
+                continue
             item = normalize_item(TorrentItem.from_mapping(json.loads(row["payload_json"])))
             item.first_seen = row["first_seen"]
             item.last_seen = row["last_seen"]
@@ -303,7 +346,9 @@ class CatalogStore:
     def load_active(self, source_ids: set[str], suppressions: Suppressions = EMPTY_SUPPRESSIONS) -> tuple[list[TorrentItem], int]:
         items: list[TorrentItem] = []
         suppressed = 0
-        for row in self.connection.execute("SELECT payload_json, first_seen, last_seen FROM records ORDER BY dedupe_key"):
+        for row in self.connection.execute("SELECT dedupe_key, payload_json, first_seen, last_seen FROM records ORDER BY dedupe_key"):
+            if self.liveness and self.liveness.is_dead(row["dedupe_key"]):
+                continue
             item = normalize_item(TorrentItem.from_mapping(json.loads(row["payload_json"])))
             item.first_seen = row["first_seen"]
             item.last_seen = row["last_seen"]

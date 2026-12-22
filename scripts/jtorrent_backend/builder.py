@@ -8,6 +8,7 @@ from .catalog import CatalogStore, load_suppressions
 from .config import load_config
 from .dedupe import dedupe_items
 from .http import HttpClient, make_http_settings
+from .liveness import LivenessStore, recheck_catalog
 from .models import TorrentItem
 from .normalize import normalize_item
 from .output import DEFAULT_MAX_JSON_FILE_BYTES, write_public
@@ -118,12 +119,16 @@ def build_index(config_path: Path, *, offline: bool = False, strict: bool = Fals
     manual_items = _manual_items(config, generated_at)
     all_items: list[TorrentItem] = [] if catalog_path else list(manual_items)
     raw_item_count = len(manual_items)
-    catalog = CatalogStore(catalog_path) if catalog_path else None
+    enabled_sources = [s for s in config.get("sources", []) if s.get("enabled", False)]
+    filtered_sources = {str(s["id"]) for s in enabled_sources if s.get("id") and _as_bool(s.get("liveness_filter"))}
+    liveness_options = settings.get("liveness", {}) or {}
+    liveness = None
+    if catalog_path and filtered_sources:
+        liveness = LivenessStore(Path(liveness_options.get("path") or catalog_path.with_name("liveness.sqlite")))
+    catalog = CatalogStore(catalog_path, liveness) if catalog_path else None
     if catalog:
         catalog.merge(manual_items, generated_at, catalog_soft_limit_bytes or None)
     source_summaries: list[dict[str, Any]] = []
-
-    enabled_sources = [s for s in config.get("sources", []) if s.get("enabled", False)]
 
     if not offline:
         for source in enabled_sources:
@@ -187,7 +192,10 @@ def build_index(config_path: Path, *, offline: bool = False, strict: bool = Fals
                     if catalog:
                         catalog_batch.append(item)
                         if len(catalog_batch) >= catalog_batch_size:
-                            catalog.merge(catalog_batch, generated_at, catalog_soft_limit_bytes or None)
+                            catalog.merge(
+                                catalog_batch, generated_at, catalog_soft_limit_bytes or None,
+                                filter_dead=str(sid) in filtered_sources,
+                            )
                             catalog_batch.clear()
                     else:
                         all_items.append(item)
@@ -195,7 +203,10 @@ def build_index(config_path: Path, *, offline: bool = False, strict: bool = Fals
                     # Keep the summary accurate even if a later page/doc fails.
                     summary["item_count"] = produced
                 if catalog and catalog_batch:
-                    catalog.merge(catalog_batch, generated_at, catalog_soft_limit_bytes or None)
+                    catalog.merge(
+                        catalog_batch, generated_at, catalog_soft_limit_bytes or None,
+                        filter_dead=str(sid) in filtered_sources,
+                    )
                     catalog_batch.clear()
                 if max_items and produced >= max_items:
                     summary["reached_max_items"] = True
@@ -253,6 +264,19 @@ def build_index(config_path: Path, *, offline: bool = False, strict: bool = Fals
                 }
             )
 
+    if catalog and liveness:
+        if not offline and _as_bool(liveness_options.get("recheck"), True):
+            try:
+                report = recheck_catalog(catalog, liveness, filtered_sources, liveness_options, utc_now_iso())
+                print(f"Liveness recheck: {report}", flush=True)
+            except Exception as exc:  # noqa: BLE001 - a failed recheck must not block or shrink a build
+                warnings.append(f"liveness recheck stopped early: {exc}")
+        print(
+            f"Liveness filter: {liveness.dead_count():,} items on the dead list; "
+            f"refused at intake: {dict(catalog.intake_skipped)}",
+            flush=True,
+        )
+
     active_source_ids = {str(source.get("id")) for source in enabled_sources if source.get("id")}
     active_source_ids.update(str(item.source_id) for item in manual_items if item.source_id)
     suppressed_count = 0
@@ -297,6 +321,8 @@ def build_index(config_path: Path, *, offline: bool = False, strict: bool = Fals
             catalog.record_run(generated_at, raw_item_count, catalog_item_count, suppressed_count)
         finally:
             catalog.close()
+            if liveness:
+                liveness.close()
         output_dir = Path(settings.get("output_dir", "public"))
         print(f"Built {manifest.get('item_count', 0)} items into {output_dir} with the streaming v4-only contract")
         if warnings:
@@ -314,6 +340,8 @@ def build_index(config_path: Path, *, offline: bool = False, strict: bool = Fals
         catalog_item_count = catalog.count()
         catalog.record_run(generated_at, raw_item_count, catalog_item_count, suppressed_count)
         catalog.close()
+        if liveness:
+            liveness.close()
         fetched_item_count = raw_item_count
     else:
         fetched_items = dedupe_items(all_items)
