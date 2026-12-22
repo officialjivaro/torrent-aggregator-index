@@ -321,8 +321,6 @@ def build_index(config_path: Path, *, offline: bool = False, strict: bool = Fals
             catalog.record_run(generated_at, raw_item_count, catalog_item_count, suppressed_count)
         finally:
             catalog.close()
-            if liveness:
-                liveness.close()
         output_dir = Path(settings.get("output_dir", "public"))
         print(f"Built {manifest.get('item_count', 0)} items into {output_dir} with the streaming v4-only contract")
         if warnings:
@@ -340,8 +338,6 @@ def build_index(config_path: Path, *, offline: bool = False, strict: bool = Fals
         catalog_item_count = catalog.count()
         catalog.record_run(generated_at, raw_item_count, catalog_item_count, suppressed_count)
         catalog.close()
-        if liveness:
-            liveness.close()
         fetched_item_count = raw_item_count
     else:
         fetched_items = dedupe_items(all_items)

@@ -11,6 +11,7 @@ import yaml
 
 import jtorrent_backend.builder as builder
 from jtorrent_backend.catalog import CatalogStore
+from jtorrent_backend.historical import open_catalog
 from jtorrent_backend.liveness import (
     ALIVE, DEAD, REASON_SOURCE_ZERO, REASON_TWO_CHECKS, SUSPECT, UNVERIFIED,
     Candidate, LivenessStore, catalog_candidates, decide, order_candidates, recheck, usable_trackers,
@@ -125,6 +126,15 @@ def test_old_snapshot_does_not_bring_a_listed_item_back(catalog: CatalogStore, l
                             "provenance_url": "https://example.org", "archive_url": "https://example.org"}, NOW)
     catalog.merge_snapshot([item(1, 9), item(2, 9)], snapshot_id="s", observed_at="2020-01-01T00:00:00Z")
     assert set(stored(catalog)) == {key(2)} and liveness.is_dead(key(1))
+
+
+def test_historical_import_uses_the_dead_list_when_there_is_one(tmp_path: Path) -> None:
+    with open_catalog(tmp_path / "catalog.sqlite") as store:
+        assert store.liveness is None
+    with LivenessStore(tmp_path / "liveness.sqlite") as store:
+        mark_dead(store, 1)
+    with open_catalog(tmp_path / "catalog.sqlite") as store:
+        assert store.liveness.is_dead(key(1))
 
 
 def test_dead_list_survives_a_restart(tmp_path: Path) -> None:

@@ -153,6 +153,8 @@ class CatalogStore:
 
     def close(self) -> None:
         self.connection.close()
+        if self.liveness:
+            self.liveness.close()
 
     def __enter__(self) -> "CatalogStore":
         return self

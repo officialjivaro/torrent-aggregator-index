@@ -19,6 +19,7 @@ import requests
 import yaml
 
 from .catalog import CatalogStore, SnapshotMergeStats
+from .liveness import LivenessStore
 from .models import TorrentItem
 from .normalize import clean_tags
 from .timeutil import utc_now_iso
@@ -315,6 +316,12 @@ def _merge_rows(
     return rows_seen, inserted, updated, skipped
 
 
+def open_catalog(catalog_path: Path) -> CatalogStore:
+    """Use the dead list when there is one, so an old snapshot cannot re-add dead items."""
+    dead_list = Path(catalog_path).with_name("liveness.sqlite")
+    return CatalogStore(catalog_path, LivenessStore(dead_list) if dead_list.is_file() else None)
+
+
 def import_snapshot(
     snapshot: dict[str, Any],
     *,
@@ -335,7 +342,7 @@ def import_snapshot(
     chunk_dir = cache_dir / "chunks" / str(snapshot["id"])
     chunk_dir.mkdir(parents=True, exist_ok=True)
 
-    with CatalogStore(catalog_path) as store:
+    with open_catalog(catalog_path) as store:
         store.begin_snapshot(snapshot, started_at)
         completed = store.completed_snapshot_chunks(str(snapshot["id"]))
         processed_now = 0
