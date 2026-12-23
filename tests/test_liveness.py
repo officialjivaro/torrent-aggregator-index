@@ -10,6 +10,7 @@ import pytest
 import yaml
 
 import jtorrent_backend.builder as builder
+import jtorrent_backend.liveness as liveness_module
 from jtorrent_backend.catalog import CatalogStore
 from jtorrent_backend.historical import open_catalog
 from jtorrent_backend.liveness import (
@@ -221,6 +222,38 @@ def test_dry_run_lists_nothing_and_a_real_run_settles_it(liveness: LivenessStore
     assert liveness.dead_count() == 0
     assert run(liveness, rows, trackers, DAY6)["counts"] == {"dead": 1}
     assert liveness.is_dead(key(1))
+
+
+def test_items_over_the_cap_stay_and_are_listed_by_a_later_run(liveness: LivenessStore) -> None:
+    rows, trackers = [Candidate(key(n), "tpb", 0) for n in range(1, 6)], [FakeTracker("a"), FakeTracker("b")]
+    report = run(liveness, rows, trackers, max_new_dead=2)
+    assert report["counts"] == {"dead": 2, "waiting": 3} and liveness.dead_count() == 2
+    # No seven-day wait for the rest, and items already listed do not use up the cap.
+    assert run(liveness, rows, trackers, DAY6, max_new_dead=2)["counts"] == {"dead": 2, "waiting": 1}
+    assert run(liveness, rows, trackers, DAY7, max_new_dead=0)["counts"] == {"dead": 2, "waiting": 1}
+    assert liveness.dead_count() == 4
+
+
+def test_a_waiting_suspect_keeps_its_first_check(liveness: LivenessStore) -> None:
+    rows, trackers = [Candidate(key(1), "tpb", 5)], [FakeTracker("a"), FakeTracker("b")]
+    run(liveness, rows, trackers)
+    assert run(liveness, rows, trackers, DAY7, max_new_dead=0)["counts"] == {"waiting": 1}
+    assert run(liveness, rows, trackers, DAY7, max_new_dead=1)["counts"] == {"dead": 1}
+
+
+@pytest.mark.parametrize(("options", "expected"), [({}, 2), ({"max_new_dead_percent": 50}, 10)])
+def test_the_cap_is_a_share_of_the_items_still_in_the_build(catalog: CatalogStore, liveness: LivenessStore, monkeypatch, options, expected) -> None:
+    catalog.merge([item(n, 0) for n in range(1, 21)] + [item(n, 9) for n in range(21, 25)], NOW)
+    for n in range(1, 5):
+        mark_dead(liveness, n)
+    good = {f"{n:040x}": 9 for n in range(21, 25)}
+    fakes = [FakeTracker("a", good), FakeTracker("b", good)]
+    for fake in fakes:
+        fake.close = lambda: None
+    monkeypatch.setattr(liveness_module, "make_trackers", lambda _names: fakes)
+    report = liveness_module.recheck_catalog(catalog, liveness, {"tpb"}, options, NOW)
+    assert report["new_dead"] == report["max_new_dead"] == expected
+    assert liveness.dead_count() == 4 + expected
 
 
 def test_order_is_zeros_first_then_oldest() -> None:

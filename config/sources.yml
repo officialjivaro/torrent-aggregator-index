@@ -22,6 +22,8 @@ settings:
     path: state/liveness.sqlite
     recheck: true
     budget_seconds: 900
+    # At most this share of the filtered items can leave in one run. The rest wait.
+    max_new_dead_percent: 10
     trackers:
     - tracker.opentrackr.org:1337
     - open.stealth.si:80

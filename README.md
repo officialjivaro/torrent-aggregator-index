@@ -171,11 +171,12 @@ Further details are in `docs/search-v4.md` and the adapter documentation under `
 
 ## Dead-item filter
 
-Off by default. Set `liveness_filter: true` on a source in `config/sources.yml` to turn it on for that source.
+Set `liveness_filter: true` on a source in `config/sources.yml` to turn it on for that source. It is on for APIBay and YTS and off for every other source.
 
 - **Intake:** a new item that the source reports with 0 seeders is not added. A later run adds it once it has seeders.
 - **Recheck:** before the build, a UDP scrape (BEP 15) asks a few public trackers for current counts. It never announces and never downloads. It stops at `budget_seconds` and continues on the next run.
 - **Dead:** the source says 0 and at least two trackers answered 0, or at least two trackers answered 0 on two checks 7 or more days apart. Unknown counts and trackers that do not answer are never evidence.
+- **Cap:** one run adds at most `max_new_dead_percent` of the filtered items to the dead list, so a large batch cannot fail the publish gate. The rest stay in the build and are due again on the next run.
 - **Dead list:** `state/liveness.sqlite`. Listed items leave the build and are refused at intake until a source or a tracker reports a seeder. The catalog record itself is not deleted.
 
 `python scripts/liveness_report.py` is a dry run. It opens the catalog read-only, lists nothing, and writes `artifacts/liveness-report.json`.

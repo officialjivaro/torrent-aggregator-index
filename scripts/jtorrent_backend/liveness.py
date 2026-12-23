@@ -25,6 +25,7 @@ INFOHASH_KEY_RE = re.compile(r"^infohash:([0-9a-f]{40})$")
 MIN_TRACKERS = 2
 RECHECK_DAYS = 7
 DEFAULT_BUDGET_SECONDS = 15 * 60
+DEFAULT_MAX_NEW_DEAD_PERCENT = 10
 DEFAULT_TRACKERS = (
     "tracker.opentrackr.org:1337",
     "open.stealth.si:80",
@@ -37,6 +38,7 @@ ALIVE = "alive"
 DEAD = "dead"
 SUSPECT = "suspect"
 UNVERIFIED = "unverified"
+WAITING = "waiting"
 
 REASON_SOURCE_ZERO = "source-zero-and-trackers-zero"
 REASON_TWO_CHECKS = "trackers-zero-twice"
@@ -149,8 +151,8 @@ class LivenessStore:
 
     def record(self, rows: Sequence[tuple[Candidate, Verdict, Sequence[ScrapeResult]]], now: str, *, dry_run: bool) -> None:
         """Save checks. A dry run keeps the evidence but leaves the dead list alone."""
-        # Too few answers is not a check: keep the older evidence and try again next time.
-        rows = [row for row in rows if row[1].state != UNVERIFIED]
+        # Too few answers is not a check, and an item over the cap waits: keep the older evidence so both stay due.
+        rows = [row for row in rows if row[1].state not in (UNVERIFIED, WAITING)]
         with self.connection:
             self.connection.executemany(
                 "INSERT OR REPLACE INTO checks VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -248,9 +250,13 @@ def recheck(
     on_alive: Callable[[list[tuple[str, int]]], None] | None = None,
     batches_per_round: int = 10,
     max_failures: int = 5,
+    max_new_dead: int | None = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
-    """Scrape the candidates in order until done or out of time. Progress is saved every round."""
+    """Scrape the candidates in order until done or out of time. Progress is saved every round.
+
+    ``max_new_dead`` limits how many items join the dead list. The rest wait for a later run.
+    """
     zero_since = {key: value[1] for key, value in store.check_times().items()}
     counts: Counter[str] = Counter()
     answered: Counter[str] = Counter()
@@ -259,6 +265,7 @@ def recheck(
     active = list(trackers)
     started = clock()
     position = 0
+    new_dead = 0
     round_size = MAX_HASHES_PER_PACKET * max(1, batches_per_round)
 
     def ask(tracker: UdpTracker, rows: Sequence[Candidate]) -> dict[str, ScrapeResult]:
@@ -289,6 +296,11 @@ def recheck(
             for item in rows:
                 answers = [reply[item.key] for reply in replies if item.key in reply]
                 verdict = decide(item.seeders, [a.seeders for a in answers], zero_since.get(item.key), now)
+                if verdict.state == DEAD and not store.is_dead(item.key):
+                    if max_new_dead is not None and new_dead >= max_new_dead:
+                        verdict = Verdict(WAITING)
+                    else:
+                        new_dead += 1
                 revived = verdict.state == ALIVE and (item.seeders == 0 or store.is_dead(item.key))
                 counts["revived" if revived else verdict.state] += 1
                 judged.append((item, verdict, answers))
@@ -302,6 +314,8 @@ def recheck(
         "checked": position,
         "not_reached": len(candidates) - position,
         "counts": dict(counts),
+        "new_dead": new_dead,
+        "max_new_dead": max_new_dead,
         "answers_by_tracker": dict(answered),
         "dropped_trackers": dropped,
         "seconds": round(clock() - started, 1),
@@ -352,6 +366,9 @@ def recheck_catalog(catalog: Any, liveness: LivenessStore, filtered_sources: set
     in_catalog = list(catalog_candidates(catalog.connection, filtered_sources))
     known = {item.key for item in in_catalog}
     pool = in_catalog + [item for item in liveness.dead_items() if item.key not in known]
+    # A share, not a fixed number, so the cap stays inside the publish gate as the listed items leave.
+    in_build = sum(not liveness.is_dead(item.key) for item in in_catalog)
+    max_new_dead = int(in_build * float(options.get("max_new_dead_percent", DEFAULT_MAX_NEW_DEAD_PERCENT)) / 100)
     trackers = make_trackers(options.get("trackers") or DEFAULT_TRACKERS)
     try:
         usable, status = usable_trackers(trackers, pick_controls(in_catalog))
@@ -359,6 +376,7 @@ def recheck_catalog(catalog: Any, liveness: LivenessStore, filtered_sources: set
             liveness, order_candidates(pool, liveness.check_times(), now), usable, now,
             budget_seconds=float(options.get("budget_seconds", DEFAULT_BUDGET_SECONDS)),
             on_alive=catalog.update_seeders,
+            max_new_dead=max_new_dead,
         )
     finally:
         for tracker in trackers:
