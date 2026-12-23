@@ -574,7 +574,7 @@ sources:
   name: The Pirate Bay
   type: apibay
   enabled: true
-  liveness_filter: false
+  liveness_filter: true
   category: general
   source_homepage: https://thepiratebay.org/
   api_base_url: https://apibay.org/
@@ -691,7 +691,7 @@ sources:
   name: YTS-branded Meta Search
   type: yts_meta_search
   enabled: true
-  liveness_filter: false
+  liveness_filter: true
   category: movies
   source_homepage: https://en.yts-official.com/
   copyright_status: unknown
