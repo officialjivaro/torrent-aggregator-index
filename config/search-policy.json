@@ -43,7 +43,8 @@
       "token_bucket_prefix_chars": 2,
       "max_query_tokens": 8,
       "max_tokens_per_record": 32,
-      "posting_chunk_entries": 10000
+      "posting_chunk_entries": 10000,
+      "working_space_soft_limit_bytes": 12000000000
     }
   },
   "governance": {
